@@ -12,6 +12,7 @@ import {
   type ScheduleGaps,
 } from "@/lib/make/manual-overlap";
 import { checkManualTotal, priceForDate } from "@/lib/make/pricing";
+import { normalizeDates, validateBlockDates } from "@/lib/make/multi-day";
 
 type PaymentMethod = "cash" | "pix" | "credit_card";
 type ManualEventKind = "block" | "commitment" | "party" | "yoga";
@@ -642,6 +643,100 @@ export async function createBlock(input: {
 
   revalidatePath("/admin/maquiagem");
   return { ok: true, id: block.id };
+}
+
+export type BlockDayConflict = { clientName: string; startsAt: string };
+
+export type CreateBlocksResult =
+  | { ok: true; count: number }
+  | { ok: false; error: string }
+  | { ok: false; kind: "appointments_on_days"; error: string; conflicts: BlockDayConflict[] };
+
+/**
+ * Bloqueio de vários dias de uma vez (viagem, temporada de eventos).
+ * Grava uma linha em make_blocked_dates por dia, num insert só: ou entram
+ * todos, ou nenhum. Make já marcada nesses dias não é cancelada: sem `force`,
+ * volta a lista para a Gaby decidir; com `force`, bloqueia mesmo assim e só
+ * fecha horário novo.
+ */
+export async function createBlocks(input: {
+  dates: string[];
+  allDay: boolean;
+  startTime?: string;
+  endTime?: string;
+  reason?: string;
+  kind?: ManualEventKind;
+  force?: boolean;
+}): Promise<CreateBlocksResult> {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "Sessão expirada, entre de novo." };
+
+  const dateError = validateBlockDates(input.dates ?? []);
+  if (dateError) return { ok: false, error: dateError };
+  const dates = normalizeDates(input.dates);
+  const kind = input.kind && MANUAL_EVENT_KINDS.has(input.kind) ? input.kind : "block";
+
+  let start_time: string | null = null;
+  let end_time: string | null = null;
+  if (!input.allDay) {
+    if (!input.startTime || !input.endTime) {
+      return { ok: false, error: "Informe início e fim, ou marque dia inteiro." };
+    }
+    if (input.endTime <= input.startTime) {
+      return { ok: false, error: "O fim precisa ser depois do início." };
+    }
+    start_time = input.startTime;
+    end_time = input.endTime;
+  }
+
+  if (!input.force) {
+    const first = combineDateTime(dates[0], "00:00:00");
+    const last = new Date(combineDateTime(dates[dates.length - 1], "00:00:00").getTime() + 24 * 3600_000);
+    const { data: appts, error: apptErr } = await supabase
+      .from("make_appointments")
+      .select("client_name, starts_at, ends_at")
+      .in("status", ["pending_payment", "confirmed"])
+      .lt("starts_at", last.toISOString())
+      .gt("ends_at", first.toISOString())
+      .order("starts_at", { ascending: true });
+    if (apptErr) return { ok: false, error: apptErr.message };
+
+    const daySet = new Set(dates);
+    const conflicts: BlockDayConflict[] = [];
+    for (const a of appts ?? []) {
+      const aStart = new Date(String(a.starts_at));
+      const aEnd = new Date(String(a.ends_at));
+      const ymd = dayYmd(aStart);
+      if (!daySet.has(ymd)) continue;
+      if (start_time && end_time) {
+        const bStart = combineDateTime(ymd, start_time);
+        const bEnd = combineDateTime(ymd, end_time);
+        if (!overlaps(aStart, aEnd, bStart, bEnd)) continue;
+      }
+      conflicts.push({ clientName: String(a.client_name), startsAt: String(a.starts_at) });
+    }
+
+    if (conflicts.length > 0) {
+      return {
+        ok: false,
+        kind: "appointments_on_days",
+        error:
+          conflicts.length === 1
+            ? "Tem 1 make marcada num desses dias."
+            : `Tem ${conflicts.length} makes marcadas nesses dias.`,
+        conflicts,
+      };
+    }
+  }
+
+  const reason = input.reason?.trim() || null;
+  const rows = dates.map((date) => ({ date, all_day: input.allDay, start_time, end_time, reason, kind }));
+  const { error } = await supabase.from("make_blocked_dates").insert(rows);
+  if (error) return { ok: false, error: error.message || "Não consegui salvar o bloqueio." };
+
+  revalidatePath("/admin/maquiagem");
+  return { ok: true, count: dates.length };
 }
 
 export async function deleteBlock(blockId: string) {

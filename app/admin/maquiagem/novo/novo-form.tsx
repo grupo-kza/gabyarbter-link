@@ -7,7 +7,9 @@ import { Loader2, AlertCircle, Save, CalendarDays, Lock, PartyPopper, StretchHor
 import { cn, formatPhoneBR } from "@/lib/utils";
 import { MAX_MANUAL_DURATION_MIN, MIN_MANUAL_DURATION_MIN } from "@/lib/make/manual-overlap";
 import { centsToBRLInput, parseBRLToCents, priceForDate } from "@/lib/make/pricing";
-import { createManualAppointment, createBlock, searchMakeClients } from "../actions";
+import { createManualAppointment, createBlock, createBlocks, searchMakeClients, type BlockDayConflict } from "../actions";
+import { MultiDayPicker } from "./multi-day-picker";
+import { MAX_BLOCK_DAYS } from "@/lib/make/multi-day";
 import {
   ConflictPrompt,
   ScheduleNotice,
@@ -350,33 +352,75 @@ function ApptForm({ services, onDone }: { services: Service[]; onDone: () => voi
 
 /* ---------- Bloqueio ---------- */
 
+function conflictLabel(iso: string): string {
+  const d = new Date(iso);
+  const dia = new Intl.DateTimeFormat("pt-BR", { timeZone: TZ, weekday: "short", day: "2-digit", month: "2-digit" })
+    .format(d)
+    .replace(/\./g, "");
+  const hora = new Intl.DateTimeFormat("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" }).format(d);
+  return `${dia} às ${hora}`;
+}
+
 function BlockForm({ onDone }: { onDone: () => void }) {
+  const today = todayYmd();
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
+  const [conflicts, setConflicts] = useState<BlockDayConflict[] | null>(null);
   const [reason, setReason] = useState("");
-  const [date, setDate] = useState(todayYmd());
+  const [dates, setDates] = useState<string[]>([today]);
   const [kind, setKind] = useState<"commitment" | "party" | "block" | "yoga">("commitment");
   const [recurring, setRecurring] = useState(false);
   const [allDay, setAllDay] = useState(false);
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
 
-  const showTimes = recurring || !allDay;
+  // "Repetir toda semana" só faz sentido com um dia só.
+  const canRepeat = dates.length === 1;
+  const isRecurring = recurring && canRepeat;
+  const showTimes = isRecurring || !allDay;
 
-  function submit() {
+  function changeDates(next: string[]) {
+    setDates(next);
+    if (next.length !== 1) setRecurring(false);
+    setConflicts(null);
     setError(null);
+  }
+
+  function submit(force = false) {
+    setError(null);
+    if (dates.length === 0) {
+      setError("Escolha pelo menos um dia.");
+      return;
+    }
+    if (dates.length > MAX_BLOCK_DAYS) {
+      setError(`Dá para bloquear até ${MAX_BLOCK_DAYS} dias de uma vez.`);
+      return;
+    }
     startTransition(async () => {
-      const res = await createBlock({
-        dateYmd: date,
-        allDay: recurring ? false : allDay,
-        startTime: start,
-        endTime: end,
-        reason,
-        kind,
-        recurring,
-      });
-      if (res.ok) onDone();
-      else setError(res.error);
+      if (isRecurring) {
+        const res = await createBlock({
+          dateYmd: dates[0],
+          allDay: false,
+          startTime: start,
+          endTime: end,
+          reason,
+          kind,
+          recurring: true,
+        });
+        if (res.ok) onDone();
+        else setError(res.error);
+        return;
+      }
+      const res = await createBlocks({ dates, allDay, startTime: start, endTime: end, reason, kind, force });
+      if (res.ok) {
+        onDone();
+        return;
+      }
+      if ("kind" in res && res.kind === "appointments_on_days") {
+        setConflicts(res.conflicts);
+        return;
+      }
+      setError(res.error);
     });
   }
 
@@ -414,59 +458,125 @@ function BlockForm({ onDone }: { onDone: () => void }) {
           value={reason}
           onChange={(e) => setReason(e.target.value)}
           className={inputCls}
-          placeholder="Ex: Casamento da Ana, Yoga, compromisso pessoal"
+          placeholder="Ex: Casamento da Ana, Viagem, compromisso pessoal"
         />
       </Field>
 
-      <Field label="Data">
-        <input type="date" value={date} onChange={(e) => setDate(e.target.value)} required className={inputCls} />
-      </Field>
+      <div>
+        <span className="block text-sm font-medium text-ink mb-1">Dias</span>
+        <p className="text-xs text-ink-soft mb-2">Toque nos dias para marcar. Pode marcar vários.</p>
+        <MultiDayPicker value={dates} onChange={changeDates} today={today} />
+      </div>
 
-      <label className="flex items-start gap-2.5 text-sm text-ink select-none cursor-pointer">
-        <input
-          type="checkbox"
-          checked={recurring}
-          onChange={(e) => setRecurring(e.target.checked)}
-          className="size-4 mt-0.5 rounded border-sand text-sage-700 focus:ring-sage-200"
-        />
-        <span>
-          Repetir toda semana neste horário
-          {recurring && date && (
-            <span className="block text-xs text-ink-soft mt-0.5">
-              Bloqueia toda <span className="capitalize">{weekdayLabel(date)}</span>.
-            </span>
-          )}
-        </span>
-      </label>
+      {canRepeat && (
+        <label className="flex items-start gap-2.5 text-sm text-ink select-none cursor-pointer">
+          <input
+            type="checkbox"
+            checked={recurring}
+            onChange={(e) => setRecurring(e.target.checked)}
+            className="size-4 mt-0.5 rounded border-sand text-sage-700 focus:ring-sage-200"
+          />
+          <span>
+            Repetir toda semana neste horário
+            {recurring && (
+              <span className="block text-xs text-ink-soft mt-0.5">
+                Bloqueia toda <span className="capitalize">{weekdayLabel(dates[0])}</span>.
+              </span>
+            )}
+          </span>
+        </label>
+      )}
 
-      {!recurring && (
+      {!isRecurring && (
         <label className="flex items-center gap-2.5 text-sm text-ink select-none cursor-pointer">
           <input
             type="checkbox"
             checked={allDay}
-            onChange={(e) => setAllDay(e.target.checked)}
+            onChange={(e) => {
+              setAllDay(e.target.checked);
+              setConflicts(null);
+            }}
             className="size-4 rounded border-sand text-sage-700 focus:ring-sage-200"
           />
-          Evento de dia inteiro
+          {dates.length > 1 ? "Dias inteiros" : "Evento de dia inteiro"}
         </label>
       )}
 
       {showTimes && (
         <div className="grid grid-cols-2 gap-3">
           <Field label="Início">
-            <input type="time" value={start} onChange={(e) => setStart(e.target.value)} required={showTimes} className={inputCls} />
+            <input
+              type="time"
+              value={start}
+              onChange={(e) => {
+                setStart(e.target.value);
+                setConflicts(null);
+              }}
+              required={showTimes}
+              className={inputCls}
+            />
           </Field>
           <Field label="Fim">
-            <input type="time" value={end} onChange={(e) => setEnd(e.target.value)} required={showTimes} className={inputCls} />
+            <input
+              type="time"
+              value={end}
+              onChange={(e) => {
+                setEnd(e.target.value);
+                setConflicts(null);
+              }}
+              required={showTimes}
+              className={inputCls}
+            />
           </Field>
+        </div>
+      )}
+
+      {conflicts && conflicts.length > 0 && (
+        <div className="rounded-[1rem] bg-cream-soft hairline p-4 space-y-3" role="alert">
+          <p className="text-sm font-medium text-ink">
+            {conflicts.length === 1
+              ? "Tem 1 make marcada nesses dias:"
+              : `Tem ${conflicts.length} makes marcadas nesses dias:`}
+          </p>
+          <ul className="space-y-1 text-sm text-ink">
+            {conflicts.map((c, i) => (
+              <li key={i}>
+                <span className="font-medium">{c.clientName}</span>{" "}
+                <span className="text-ink-soft">{conflictLabel(c.startsAt)}</span>
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-ink-soft">
+            Se bloquear mesmo assim, essas makes continuam marcadas. Só fecham os horários livres.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setConflicts(null)}
+              className="px-3 py-2.5 rounded-full bg-paper hairline text-sm font-medium text-ink"
+            >
+              Voltar
+            </button>
+            <button
+              type="button"
+              disabled={pending}
+              onClick={() => submit(true)}
+              className="px-3 py-2.5 rounded-full bg-ink text-cream text-sm font-medium disabled:opacity-50"
+            >
+              Bloquear mesmo assim
+            </button>
+          </div>
         </div>
       )}
 
       {error && <ErrorLine>{error}</ErrorLine>}
 
-      <SubmitBtn pending={pending} tone="neutral">
-        <CalendarDays className="size-4" /> Salvar evento
-      </SubmitBtn>
+      {!conflicts && (
+        <SubmitBtn pending={pending} tone="neutral">
+          <CalendarDays className="size-4" />
+          {dates.length > 1 ? `Bloquear ${dates.length} dias` : "Salvar evento"}
+        </SubmitBtn>
+      )}
     </form>
   );
 }

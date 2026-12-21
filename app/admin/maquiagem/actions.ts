@@ -675,6 +675,7 @@ export async function createBlocks(input: {
   const dateError = validateBlockDates(input.dates ?? []);
   if (dateError) return { ok: false, error: dateError };
   const dates = normalizeDates(input.dates);
+  if (dates[0] < dayYmd(new Date())) return { ok: false, error: "Tem dia que já passou na lista." };
   const kind = input.kind && MANUAL_EVENT_KINDS.has(input.kind) ? input.kind : "block";
 
   let start_time: string | null = null;
@@ -730,13 +731,35 @@ export async function createBlocks(input: {
     }
   }
 
+  // Dia que já tem o mesmo bloqueio (mesmo horário ou dia inteiro) não ganha linha repetida.
+  const { data: existing, error: exErr } = await supabase
+    .from("make_blocked_dates")
+    .select("date, all_day, start_time, end_time")
+    .in("date", dates);
+  if (exErr) return { ok: false, error: exErr.message };
+  const hm = (t: unknown) => (t ? String(t).slice(0, 5) : null);
+  const already = new Set(
+    (existing ?? [])
+      .filter((b) =>
+        input.allDay
+          ? Boolean(b.all_day)
+          : !b.all_day && hm(b.start_time) === start_time && hm(b.end_time) === end_time,
+      )
+      .map((b) => String(b.date)),
+  );
+  const toInsert = dates.filter((d) => !already.has(d));
+  if (toInsert.length === 0) {
+    revalidatePath("/admin/maquiagem");
+    return { ok: true, count: 0 };
+  }
+
   const reason = input.reason?.trim() || null;
-  const rows = dates.map((date) => ({ date, all_day: input.allDay, start_time, end_time, reason, kind }));
+  const rows = toInsert.map((date) => ({ date, all_day: input.allDay, start_time, end_time, reason, kind }));
   const { error } = await supabase.from("make_blocked_dates").insert(rows);
   if (error) return { ok: false, error: error.message || "Não consegui salvar o bloqueio." };
 
   revalidatePath("/admin/maquiagem");
-  return { ok: true, count: dates.length };
+  return { ok: true, count: toInsert.length };
 }
 
 export async function deleteBlock(blockId: string) {

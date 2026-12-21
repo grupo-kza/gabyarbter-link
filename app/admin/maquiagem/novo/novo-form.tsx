@@ -381,6 +381,7 @@ function BlockForm({ onDone }: { onDone: () => void }) {
 
   function changeDates(next: string[]) {
     setDates(next);
+    if (next.length !== 1) setRecurring(false);
     setConflicts(null);
     setError(null);
   }

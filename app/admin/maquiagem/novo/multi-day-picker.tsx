@@ -62,6 +62,7 @@ export function MultiDayPicker({
   function markRange() {
     if (!from || !to) return;
     const a = from < today ? today : from;
+    if (to < a) return; // período todo no passado ou invertido
     onChange(addRange(value, a, to));
     setFrom("");
     setTo("");
